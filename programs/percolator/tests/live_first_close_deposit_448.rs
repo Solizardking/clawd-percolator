@@ -343,11 +343,12 @@ fn live_first_448_partial_deposit_is_credited_exactly_and_the_close_still_finali
 
 /// Reachability pin for the reporter's step 1 AS WRITTEN: a Live liquidation whose
 /// residual exceeds one chunk does not leave a half-booked ledger behind — it is
-/// refused with `RecoveryRequired` (all-or-nothing), and with the cap lifted the same
+/// refused with `RecoveryRequired` (all-or-nothing), and with the cap lifted to MAX_VAULT_TVL (the largest admitted chunk; larger
+/// chunks are refused as InvalidConfig since upstream d9798d6a) the same
 /// liquidation absorbs the whole residual in one call and finalizes.
 #[test]
 fn live_liquidation_is_all_or_nothing_it_never_leaves_a_multi_chunk_residual() {
-    for (cap, expect_ok) in [(20u128, false), (u64::MAX as u128, true)] {
+    for (cap, expect_ok) in [(20u128, false), (percolator::MAX_VAULT_TVL, true)] {
         let (mut header, mut markets) = market_fixture(100);
         let mut long_h = account_fixture(71);
         let mut short_h = account_fixture(72);

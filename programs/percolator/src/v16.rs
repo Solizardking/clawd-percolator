@@ -4588,6 +4588,13 @@ impl V16Config {
             || self.max_bankrupt_close_lifetime_slots == 0
             || self.asset_activation_cooldown_slots == 0
             || self.public_b_chunk_atoms == 0
+            // A chunk is a number of collateral atoms, so no useful chunk exceeds the
+            // largest vault. The bound also keeps `(chunk + 1) * SOCIAL_LOSS_DEN` inside
+            // u128: from 340282366920938463 atoms on, every B-settlement step of an
+            // account with a loss weight fails with ArithmeticOverflow (the condition is
+            // exact, proved for kernel_b_settlement_chunk), so a market admitted with
+            // such a chunk would freeze every position on a side after a social loss.
+            || self.public_b_chunk_atoms > MAX_VAULT_TVL
             || self.max_recovery_fallback_deviation_bps > MAX_RECOVERY_FALLBACK_DEVIATION_BPS
             || self.backing_fee_kink_util_bps == 0
             || self.backing_fee_kink_util_bps >= MAX_BACKING_FEE_UTIL_BPS
@@ -14667,7 +14674,9 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
 
     /// Stages distinct per-asset oracle targets and validates the resulting market once. A batch
     /// is one committed observation event, so any number of changed targets advances the global
-    /// oracle epoch exactly once.
+    /// oracle epoch exactly once. A changed target restarts the asset's price-cap anchor
+    /// (`fund_px_last`) at its current effective price, as the path accrual does when it is given
+    /// a new target.
     pub fn set_asset_raw_oracle_targets_not_atomic(
         &mut self,
         targets: &[(usize, u64)],
@@ -14709,6 +14718,13 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         };
         for &(asset_index, target) in targets {
             let mut asset = self.asset_state(asset_index)?;
+            if asset.raw_oracle_target_price != target {
+                // A new target starts a new trajectory: the path accrual's price-cap anchor is the
+                // mark at which the target took effect, as when the path accrual is given the new
+                // target itself (INV-045). Kept from an earlier target, the anchor let one path step
+                // move the mark by `anchor / mark` times the per-target rate.
+                asset.fund_px_last = asset.effective_price;
+            }
             asset.raw_oracle_target_price = target;
             self.set_asset_state(asset_index, asset)?;
         }
@@ -15829,6 +15845,15 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 selected_leg_before
             }
             PermissionlessCrankActionV16::SettleB { asset_index } => {
+                // A leg settles its K/F before its B loss (spec, K/F settlement: the net
+                // delta is the K/F delta minus the B loss), as the refresh, the side-effect
+                // settlement and the Recovery forfeit already do; this is the side-effect
+                // settlement's K/F step. Booked first, a winner's B share is a debt that its
+                // later K/F gain cures from the source domain's backing, so the order in
+                // which cranks reach a bankrupt loser and its winners would decide what the
+                // domain's provider and the winners keep. (upstream aeyakovenko/percolator
+                // 263c34d4)
+                self.settle_account_kf_effects_not_atomic(account, false)?;
                 let out = self.settle_account_b_chunk(
                     account,
                     asset_index,
@@ -21273,6 +21298,44 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         Ok(true)
     }
 
+    /// Resolved mode. Whether some account is still known to have a loss to settle
+    /// or to book: a stored leg has not settled its final K/F, an account is marked
+    /// with an unsettled B charge or still owes a loss, or a loss barrier is
+    /// pending. While this holds, an account with a waiting Recovery obligation
+    /// keeps all of its legs, as it always has. Once it no longer holds, such an
+    /// account lets its other legs go
+    /// (`detach_solvent_active_legs_for_resolved_close`).
+    ///
+    /// This does not say that no residual can ever be booked again: a B charge that
+    /// was booked onto a side is not counted here until its account is next
+    /// touched. That is why the obligation itself is never released on this
+    /// answer; it still waits until no real position is attached opposite it.
+    fn resolved_residual_can_still_be_booked(&self) -> V16Result<bool> {
+        if self.header.negative_pnl_account_count.get() != 0
+            || self.header.b_stale_account_count.get() != 0
+        {
+            return Ok(true);
+        }
+        let configured = self.header.config.max_market_slots.get() as usize;
+        let mut index = 0usize;
+        while index < configured {
+            let slot = self
+                .markets
+                .get(index)
+                .ok_or(V16Error::InvalidLeg)?
+                .engine_slot();
+            if slot.asset.stale_account_count_long.get() != 0
+                || slot.asset.stale_account_count_short.get() != 0
+                || slot.pending_domain_loss_barrier_long.get() != 0
+                || slot.pending_domain_loss_barrier_short.get() != 0
+            {
+                return Ok(true);
+            }
+            index += 1;
+        }
+        Ok(false)
+    }
+
     fn detach_solvent_active_legs_for_resolved_close(
         &mut self,
         account: &mut PortfolioV16ViewMut<'_>,
@@ -21290,6 +21353,17 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         }
 
         let configured_max = self.header.config.max_market_slots.get() as usize;
+        // A Recovery obligation (zero basis, retained loss weight) stays attached
+        // while a real position is attached on the opposite side of its asset: a
+        // bankruptcy of that position would be shared with it. While some account
+        // in the market still has a loss to settle or to book, the obligation keeps
+        // the account's other legs attached as well. After that it holds only
+        // itself. If it went on holding the others, two accounts that each have an
+        // obligation on one asset and a real position on another, crossed, would
+        // wait for each other for ever: each real position is what the other
+        // account's obligation waits for. Neither could close, and through the
+        // payout blockers no positive PnL in the market could be paid.
+        let mut waiting_obligation = [false; V16_MAX_PORTFOLIO_ASSETS_N];
         let mut slot = 0usize;
         while slot < V16_MAX_PORTFOLIO_ASSETS_N {
             let leg = account.header.legs[slot].try_to_runtime()?;
@@ -21308,7 +21382,10 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                     && leg.loss_weight != 0
                     && !self.recovery_pending_obligation_release_allowed(asset_index, leg.side)?
                 {
-                    return Ok(());
+                    if self.resolved_residual_can_still_be_booked()? {
+                        return Ok(());
+                    }
+                    waiting_obligation[slot] = true;
                 }
                 let asset = self.asset_state(asset_index)?;
                 if Self::leg_has_exhausted_effective_oi(asset, leg) {
@@ -21337,7 +21414,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         let mut slot = 0usize;
         while slot < V16_MAX_PORTFOLIO_ASSETS_N {
             let leg = account.header.legs[slot].try_to_runtime()?;
-            if leg.active {
+            if leg.active && !waiting_obligation[slot] {
                 let asset_index = leg.asset_index as usize;
                 let asset = self.asset_state(asset_index)?;
                 let side_effective_oi_q = match leg.side {
